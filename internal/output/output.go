@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/fatih/color"
@@ -84,14 +85,22 @@ func (p *Printer) Print(r Result) {
 	// Cause
 	red.Fprint(w, p.tr("  WHY IT FAILS", "  POURQUOI ÇA ÉCHOUE"))
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, indent(r.Diagnosis.Cause, "  "))
+	fmt.Fprintln(w, indent(sanitizeForTerminal(r.Diagnosis.Cause), "  "))
 	fmt.Fprintln(w)
 
 	// Suggestion
 	if strings.TrimSpace(r.Diagnosis.Suggestion) != "" {
 		green.Fprint(w, p.tr("  HOW TO FIX IT", "  COMMENT CORRIGER"))
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, indent(r.Diagnosis.Suggestion, "  "))
+		fmt.Fprintln(w, indent(sanitizeForTerminal(r.Diagnosis.Suggestion), "  "))
+		if r.Source == SourceLLM && looksLikeRiskyShellPipe(r.Diagnosis.Suggestion) {
+			fmt.Fprintln(w)
+			red.Fprintln(w, indent(p.tr(
+				"⚠ This suggestion pipes a remote script directly into a shell. Read it before running it "+
+					"— an AI guess should never be executed blindly.",
+				"⚠ Cette suggestion redirige un script distant directement vers un shell. Lisez-le avant de "+
+					"l'exécuter — une hypothèse IA ne doit jamais être exécutée aveuglément."), "  "))
+		}
 		fmt.Fprintln(w)
 	}
 
@@ -269,6 +278,44 @@ func (p *Printer) writer() io.Writer {
 		return os.Stdout
 	}
 	return p.Out
+}
+
+// riskyShellPipeRE flags the "download and execute" shell idiom in an AI
+// suggestion. It is a best-effort heuristic, not a guarantee: it exists as a
+// second line of defence alongside the "AI answers are not verified" notice,
+// for the case where the model was steered by injected content in the
+// snapshot into proposing something actively dangerous.
+var riskyShellPipeRE = regexp.MustCompile(`(?i)\b(curl|wget)\b[^|\n]*\|\s*(sudo\s+)?(bash|sh|zsh|python[0-9.]*)\b`)
+
+func looksLikeRiskyShellPipe(s string) bool {
+	return riskyShellPipeRE.MatchString(s)
+}
+
+// sanitizeForTerminal strips control and escape bytes from cluster-sourced
+// text before it reaches the terminal.
+//
+// Diagnosis.Cause and Diagnosis.Suggestion are built (directly, or via the
+// LLM fallback) from Kubernetes Event messages and container state messages.
+// That text is not operator-authored: anyone with `create` on events, or any
+// workload writing its own termination message, can put arbitrary bytes
+// there — including ANSI/CSI/OSC escape sequences that clear the screen,
+// rewrite the window title, or on some terminals write to the clipboard.
+// Newlines and tabs are kept because multi-line causes/suggestions rely on
+// them; every other C0 control byte and DEL is dropped.
+func sanitizeForTerminal(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n' || r == '\t':
+			b.WriteRune(r)
+		case r < 0x20 || r == 0x7f:
+			// drop C0 control bytes and DEL, including ESC (0x1b) and BEL (0x07)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // indent prefixes every line, so multi-line causes stay aligned under their
